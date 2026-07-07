@@ -11,10 +11,11 @@ static Adafruit_BMP280 bmp;
 static bool _initialized = false;
 
 // Кольцевой буфер для тренда давления
-static float  _pressureHistory[PRESSURE_HISTORY_SIZE] = {};
-static uint32_t _historyTime[PRESSURE_HISTORY_SIZE]   = {};
-static uint8_t  _historyIdx  = 0;
+static float    _pressureHistory[PRESSURE_HISTORY_SIZE] = {};
+static uint32_t _historyTime[PRESSURE_HISTORY_SIZE]     = {};
+static uint8_t  _historyIdx   = 0;
 static uint8_t  _historyCount = 0;
+static uint32_t _lastHistoryMs = 0;
 
 bool sensorInit() {
     Wire.begin(BMP280_SDA_PIN, BMP280_SCL_PIN);
@@ -43,12 +44,15 @@ bool sensorInit() {
 static float calcTrend() {
     if (_historyCount < 2) return 0.0f;
 
-    // Берём самый старый и самый свежий элементы
-    uint8_t oldest = (_historyIdx + PRESSURE_HISTORY_SIZE - _historyCount + 1) % PRESSURE_HISTORY_SIZE;
+    // _historyIdx указывает на СЛЕДУЮЩИЙ слот записи, поэтому:
+    //   newest = idx - 1
+    //   oldest = idx - count        (было idx - count + 1 → off-by-one,
+    //                                самая старая точка выпадала из окна)
     uint8_t newest = (_historyIdx + PRESSURE_HISTORY_SIZE - 1) % PRESSURE_HISTORY_SIZE;
+    uint8_t oldest = (_historyIdx + PRESSURE_HISTORY_SIZE - _historyCount) % PRESSURE_HISTORY_SIZE;
 
-    float   dp = _pressureHistory[newest] - _pressureHistory[oldest];
-    uint32_t dt = _historyTime[newest] - _historyTime[oldest];  // мс
+    float    dp = _pressureHistory[newest] - _pressureHistory[oldest];
+    uint32_t dt = _historyTime[newest] - _historyTime[oldest];  // мс (беззнаковое вычитание корректно при переполнении millis)
 
     if (dt < 1000) return 0.0f;
     return dp / (dt / 3600000.0f);   // гПа/ч
@@ -56,10 +60,10 @@ static float calcTrend() {
 
 // Прогноз по тренду (упрощённый метод Бьюри)
 static uint8_t calcForecast(float trendPerHour) {
-    if (_historyCount < 3)   return 0;    // недостаточно данных
+    if (_historyCount < 3)    return 0;   // недостаточно данных (≥ 10 мин истории)
     if (trendPerHour >  0.5f) return 1;   // ясно
     if (trendPerHour < -0.5f) return 3;   // дождь
-    return 2;                              // переменно
+    return 2;                             // переменно
 }
 
 SensorData sensorRead() {
@@ -99,10 +103,17 @@ SensorData sensorRead() {
     data.airDensity = (p * 100.0f) / (287.05f * (t + 273.15f));
 
     // 4. История и тренд
-    _pressureHistory[_historyIdx] = p;
-    _historyTime[_historyIdx]     = millis();
-    _historyIdx = (_historyIdx + 1) % PRESSURE_HISTORY_SIZE;
-    if (_historyCount < PRESSURE_HISTORY_SIZE) _historyCount++;
+    //    Точка пишется раз в PRESSURE_HISTORY_INTERVAL_MS (5 мин),
+    //    а не при каждом опросе. Иначе окно тренда = 6 × 10 с = 1 минута,
+    //    и порог ±0.5 гПа/ч ловил бы чистый шум сенсора.
+    uint32_t now = millis();
+    if (_historyCount == 0 || now - _lastHistoryMs >= PRESSURE_HISTORY_INTERVAL_MS) {
+        _lastHistoryMs = now;
+        _pressureHistory[_historyIdx] = p;
+        _historyTime[_historyIdx]     = now;
+        _historyIdx = (_historyIdx + 1) % PRESSURE_HISTORY_SIZE;
+        if (_historyCount < PRESSURE_HISTORY_SIZE) _historyCount++;
+    }
 
     data.pressureTrend = calcTrend();
     data.forecastIcon  = calcForecast(data.pressureTrend);
