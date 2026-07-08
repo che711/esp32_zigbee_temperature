@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "sensor.h"
+#include "battery.h"
 #include "webserver.h"
 #include "mqtt.h"
 #include "sysinfo.h"
@@ -13,16 +14,17 @@
 //  main.cpp  —  точка входа, WiFi, OTA, главный цикл
 // ============================================================
 
-// Глобальный буфер данных (пишет sensor, читают web + mqtt)
-static SensorData latestData{};
+// Глобальные буферы (пишет sensor/battery, читают web + mqtt)
+static SensorData  latestData{};
+static BatteryData latestBattery{};
 static unsigned long lastSensorRead = 0;
 
 // ── Статус LED (WS2812 на GPIO8) ──────────────────────────────
-// Минимальная реализация без библиотеки (один пиксель, RMT)
-
 static void ledColor(uint8_t r, uint8_t g, uint8_t b) {
-    // Используем простой digitalWrite-паттерн через neopixelWrite (arduino-esp32 ≥ 3.x)
-    rgbLedWrite(LED_PIN, r, g, b);  // WS2812: порядок G-R-B
+    // rgbLedWrite сам настраивает пин под RMT.
+    // ВАЖНО: pinMode(LED_PIN, OUTPUT) вызывать НЕЛЬЗЯ —
+    // это ломает RMT-конфигурацию адресного светодиода.
+    rgbLedWrite(LED_PIN, r, g, b);
 }
 
 // ── WiFi ──────────────────────────────────────────────────────
@@ -90,7 +92,7 @@ static void otaInit() {
 }
 
 // ── Печать данных в Serial ───────────────────────────────────
-static void printData(const SensorData& d) {
+static void printData(const SensorData& d, const BatteryData& bat) {
     if (!d.valid) {
         Serial.println("[Sensor] Нет данных.");
         return;
@@ -108,14 +110,25 @@ static void printData(const SensorData& d) {
                   trendSign, d.pressureTrend,
                   forecastEmoji(d.forecastIcon), forecastText(d.forecastIcon));
 
+    // Питание
+#if BATTERY_ENABLED
+    if (bat.valid) {
+        Serial.printf("[Питание] АКБ: %.2f В (%u%%)%s\n",
+                      bat.voltage, bat.percent,
+                      bat.low ? "  ⚠ РАЗРЯЖЕНА" : "");
+    } else {
+        Serial.println("[Питание] USB / АКБ не обнаружена");
+    }
+#endif
+
     // Системная информация
     SysInfo sys = sysInfoRead();
-    Serial.printf("[Система] Чип: %.1f°C  |  CPU: %u МГц  |  Heap: %u кБ свободно (%u%%)\n",
-                  sys.chipTempC, sys.cpuFreqMHz,
-                  sys.freeHeap / 1024, sys.heapUsedPct);
-    Serial.printf("[Сеть]    %s  |  IP: %s  |  RSSI: %d dBm (%u%%) %s\n",
+    Serial.printf("[Система] Чип: %.1f°C  |  CPU: %lu МГц  |  Heap: %lu кБ свободно (%u%%)\n",
+                  sys.chipTempC, (unsigned long)sys.cpuFreqMHz,
+                  (unsigned long)(sys.freeHeap / 1024), sys.heapUsedPct);
+    Serial.printf("[Сеть]    %s  |  IP: %s  |  RSSI: %ld dBm (%u%%) %s\n",
                   sys.ssid.c_str(), sys.ip.c_str(),
-                  sys.rssi, sys.rssiPct, rssiQuality(sys.rssi));
+                  (long)sys.rssi, sys.rssiPct, rssiQuality(sys.rssi));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -124,7 +137,6 @@ void setup() {
     delay(500);
     Serial.println("\n\n=== ESP32-C6 Weather Station ===");
 
-    pinMode(LED_PIN, OUTPUT);
     ledColor(0, 0, 5);   // dim синий при старте
 
     // Сенсор
@@ -136,18 +148,20 @@ void setup() {
         }
     }
 
-    // OLED (инициализировать ПОСЛЕ sensorInit — Wire уже поднят)
+    // Батарея
+    batteryInit();
 
     // Первое чтение сразу
-    latestData = sensorRead();
-    printData(latestData);
+    latestData    = sensorRead();
+    latestBattery = batteryRead();
+    printData(latestData, latestBattery);
 
     wifiConnect();
     sysInfoInit();
     mdnsInit();
     otaInit();
 
-    webServerInit(&latestData);
+    webServerInit(&latestData, &latestBattery);
 
 #if MQTT_ENABLED
     mqttInit();
@@ -165,27 +179,31 @@ void loop() {
     // Веб-сервер
     webServerHandle();
 
-    // Опрос сенсора по таймеру
+    // Опрос сенсора и батареи по таймеру
     unsigned long now = millis();
     if (now - lastSensorRead >= SENSOR_INTERVAL_MS) {
         lastSensorRead = now;
-        latestData = sensorRead();
-        printData(latestData);
+        latestData    = sensorRead();
+        latestBattery = batteryRead();
+        printData(latestData, latestBattery);
 
-        // Индикация: зелёный при норме, красный при ошибке
-        if (latestData.valid) {
-            ledColor(0, 3, 0);
+        // Индикация: зелёный — норма, жёлтый — АКБ разряжена,
+        // красный — ошибка сенсора
+        if (!latestData.valid) {
+            ledColor(3, 0, 0);
+        } else if (latestBattery.valid && latestBattery.low) {
+            ledColor(6, 3, 0);
             delay(50);
             ledColor(0, 0, 0);
         } else {
-            ledColor(3, 0, 0);
+            ledColor(0, 3, 0);
+            delay(50);
+            ledColor(0, 0, 0);
         }
     }
 
-    // OLED — обновляем в каждой итерации (внутри есть таймер страниц)
-
     // MQTT
 #if MQTT_ENABLED
-    mqttLoop(latestData);
+    mqttLoop(latestData, latestBattery);
 #endif
 }

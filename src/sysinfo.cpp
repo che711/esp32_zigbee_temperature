@@ -6,40 +6,53 @@
 // ============================================================
 //  sysinfo.cpp  —  системные метрики + измерение загрузки CPU
 //
-//  CPU load: запускаем низкоприоритетную задачу которая
-//  крутит счётчик. Чем меньше итераций — тем выше загрузка.
+//  CPU load: низкоприоритетная задача крутит счётчик короткими
+//  «вспышками» по 100 мс. Чем меньше итераций относительно
+//  калибровки — тем выше загрузка.
+//
+//  ВАЖНО: между вспышками обязателен vTaskDelay() — иначе
+//  задача с приоритетом 1 навсегда вытесняет idle-задачу
+//  (приоритет 0), idle не кормит task watchdog, и C6 уходит
+//  в ребут по WDT. taskYIELD() уступает только равным и выше.
 // ============================================================
 
 static volatile uint8_t  _cpuLoad    = 0;
-static volatile uint32_t _calibrated = 0;  // базовое кол-во итераций за 500мс
+static volatile uint32_t _calibrated = 0;  // итераций за вспышку при idle
 
 static void cpuMonitorTask(void* pv) {
-    const uint32_t WINDOW_MS = 500;
+    const uint32_t BURST_MS = 100;   // окно измерения
+    const uint32_t REST_MS  = 400;   // пауза — idle-задача дышит, WDT сыт
 
-    // Калибровка: первые 500мс считаем сколько итераций при idle
+    // Даём системе доинициализироваться перед калибровкой
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    // Калибровка: сколько итераций во «вспышке» при простое
     uint32_t t = millis();
     uint32_t cal = 0;
-    while (millis() - t < WINDOW_MS) { cal++; taskYIELD(); }
+    while (millis() - t < BURST_MS) { cal++; taskYIELD(); }
     _calibrated = cal ? cal : 1;
 
     // Основной цикл
-    while (1) {
+    while (true) {
         t = millis();
         uint32_t cnt = 0;
-        while (millis() - t < WINDOW_MS) { cnt++; taskYIELD(); }
+        while (millis() - t < BURST_MS) { cnt++; taskYIELD(); }
 
-        // Если получили меньше итераций чем в idle — CPU занят
         uint8_t load = 0;
         if (cnt < _calibrated) {
             load = (uint8_t)(100UL - (cnt * 100UL / _calibrated));
         }
-        _cpuLoad = load;
+        // Экспоненциальное сглаживание, чтобы цифра не дёргалась
+        _cpuLoad = (uint8_t)((_cpuLoad * 3 + load) / 4);
+
+        vTaskDelay(pdMS_TO_TICKS(REST_MS));
     }
 }
 
 void sysInfoInit() {
-    // Запускаем на idle-приоритете (0+1), отдельное ядро не нужно
-    xTaskCreate(cpuMonitorTask, "cpu_mon", 1024, nullptr, 1, nullptr);
+    // Стек 1024 байта был на грани (FreeRTOS + millis + локальные
+    // переменные) — 2048 с запасом.
+    xTaskCreate(cpuMonitorTask, "cpu_mon", 2048, nullptr, 1, nullptr);
     Serial.println("[SysInfo] CPU monitor task started.");
 }
 
