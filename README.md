@@ -1,6 +1,6 @@
-# ESP32-C6-Zero + BMP280 — Метеостанция
+# ESP32-C6-Zero + BMP280. Weather station
 
-Метеостанция на базе Waveshare ESP32-C6-Zero с сенсором BMP280.  
+Weather station based on Waveshare ESP32-C6-Zero with BMP280 sensor.  
 Измеряет **температуру**, **атмосферное давление** и **расчётную высоту** над уровнем моря.
 
 ---
